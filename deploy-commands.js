@@ -130,9 +130,16 @@ const commands = [
   },
   {
     name: "profile",
-    description: "View or clear what the bot remembers about you.",
+    description: "View or clear what the bot remembers about you (Admins can inspect other users).",
     options: [
-      { name: "view", description: "View your memory profile", type: 1 },
+      {
+        name: "view",
+        description: "View saved memory profile",
+        type: 1,
+        options: [
+          { name: "user", description: "(Admin only) Target user whose memory profile you want to view", type: 6, required: false },
+        ],
+      },
       { name: "wipe", description: "Wipe all your saved facts and memory", type: 1 },
     ],
   },

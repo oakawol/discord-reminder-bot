@@ -780,11 +780,12 @@ const aiToolDefinitions = [
         type: 'function',
         function: {
             name: 'list_brain_memories',
-            description: 'Lists stored facts and instructions in the bot\'s long-term memory (brain) for a specific scope.',
+            description: 'Lists stored facts and instructions in the bot\'s long-term memory (brain) for a specific scope. Admins can optionally pass targetUserId to view another user\'s brain memories.',
             parameters: {
                 type: 'object',
                 properties: {
-                    scope: { type: 'string', enum: ['user', 'server', 'global', 'all'], description: 'The scope to list memories for.' }
+                    scope: { type: 'string', enum: ['user', 'server', 'global', 'all'], description: 'The scope to list memories for.' },
+                    targetUserId: { type: 'string', description: 'Optional Discord user ID (ADMINISTRATOR ONLY).' }
                 },
                 required: ['scope']
             }
@@ -794,11 +795,12 @@ const aiToolDefinitions = [
         type: 'function',
         function: {
             name: 'recall_memory',
-            description: 'Searches deep long-term memory for the current user across ALL past DMs, server conversations, saved facts, and profile summaries. Use this whenever the user asks "what did I tell you", "do you remember", "check our DMs", or references an older topic.',
+            description: 'Searches deep long-term memory across past DMs, server conversations, saved facts, and profile summaries. By default searches the current speaker\'s own memory. ONLY if the speaker is an Administrator asking about another user, set targetUserId to inspect that other user\'s memory.',
             parameters: {
                 type: 'object',
                 properties: {
-                    query: { type: 'string', description: 'Topic or keywords to search for (e.g. "exam", "girlfriend", "dm", "project", "birthday")' }
+                    query: { type: 'string', description: 'Topic or keywords to search for (use "all" when showing a general memory overview, or keywords like "exam", "dm", "project")' },
+                    targetUserId: { type: 'string', description: 'Optional Discord user ID of another user (ADMINISTRATOR ONLY — leave empty for the current user).' }
                 },
                 required: ['query']
             }
@@ -958,6 +960,51 @@ const aiToolDefinitions = [
         }
     }
 ];
+
+async function isMessageAdmin(message) {
+    if (!message) return false;
+    if (message.guild && message.member) {
+        if (message.member.permissions?.has(PermissionFlagsBits.Administrator)) return true;
+        const config = db.getGuildConfig(message.guild.id);
+        return Boolean(config?.adminRoleId && message.member.roles.cache.has(config.adminRoleId));
+    }
+    if (!message.guild && process.env.GUILD_ID && message.client) {
+        const homeGuild = message.client.guilds.cache.get(process.env.GUILD_ID);
+        if (homeGuild) {
+            const member = homeGuild.members.cache.get(message.author.id)
+                || await homeGuild.members.fetch(message.author.id).catch(() => null);
+            if (member) {
+                if (member.permissions?.has(PermissionFlagsBits.Administrator)) return true;
+                const config = db.getGuildConfig(homeGuild.id);
+                return Boolean(config?.adminRoleId && member.roles.cache.has(config.adminRoleId));
+            }
+        }
+    }
+    return false;
+}
+
+function resolveTargetUserId(rawTarget, message) {
+    if (!rawTarget) return message.author.id;
+    const cleaned = String(rawTarget).trim();
+    const idMatch = cleaned.match(/(\d{17,20})/);
+    if (idMatch) return idMatch[1];
+
+    const nameLower = cleaned.replace(/^@/, '').toLowerCase();
+    if (message.guild?.members?.cache) {
+        const foundMember = Array.from(message.guild.members.cache.values()).find(m =>
+            m.user?.username?.toLowerCase() === nameLower ||
+            (m.nickname && m.nickname.toLowerCase() === nameLower)
+        );
+        if (foundMember) return foundMember.id;
+    }
+    if (message.client?.users?.cache) {
+        const foundClientUser = Array.from(message.client.users.cache.values()).find(u =>
+            u.username?.toLowerCase() === nameLower
+        );
+        if (foundClientUser) return foundClientUser.id;
+    }
+    return cleaned;
+}
 
 async function executeTool(tName, args, message) {
     try {
@@ -1692,8 +1739,28 @@ async function executeTool(tName, args, message) {
                 return `Successfully deleted ${deleted.changes} matching memories from ${effectiveScope} scope! 🗑️✨`;
             }
             case 'recall_memory': {
-                const memResult = db.searchUserMemory(message.author.id, args.query || '', message.guild?.id || null);
-                const parts = [];
+                const requestedTarget = args.targetUserId ? resolveTargetUserId(args.targetUserId, message) : message.author.id;
+                const isLookingUpOtherUser = requestedTarget && requestedTarget !== message.author.id;
+
+                if (isLookingUpOtherUser) {
+                    const isAdmin = await isMessageAdmin(message);
+                    if (!isAdmin) {
+                        return 'ACCESS DENIED: Only server Administrators can view another user\'s saved memory, profile, or DMs. Politely refuse this request and do NOT reveal anything about other users.';
+                    }
+                }
+
+                const targetId = requestedTarget || message.author.id;
+                let targetLabel = targetId === message.author.id ? message.author.username : `<@${targetId}>`;
+                if (isLookingUpOtherUser && message.client?.users) {
+                    const fetchedUser = message.client.users.cache.get(targetId)
+                        || await message.client.users.fetch(targetId).catch(() => null);
+                    if (fetchedUser) {
+                        targetLabel = `${fetchedUser.username} (<@${targetId}>)`;
+                    }
+                }
+
+                const memResult = db.searchUserMemory(targetId, args.query || 'all', message.guild?.id || null);
+                const parts = [`Memory Lookup for: ${targetLabel}`];
                 if (memResult.preferredName) {
                     parts.push(`Preferred Name: ${memResult.preferredName}`);
                 }
@@ -1701,46 +1768,55 @@ async function executeTool(tName, args, message) {
                     parts.push(`Long-Term Summary:\n${memResult.summary}`);
                 }
                 if (memResult.matchedFacts.length > 0) {
-                    parts.push(`Matching Saved Facts (${memResult.totalFacts} total):\n${memResult.matchedFacts.map(f => `• ${f}`).join('\n')}`);
+                    parts.push(`Saved Facts (${memResult.totalFacts} total):\n${memResult.matchedFacts.map(f => `• ${f}`).join('\n')}`);
                 }
                 if (memResult.matchedBrain.length > 0) {
-                    parts.push(`Matching Brain Memories:\n${memResult.matchedBrain.join('\n')}`);
+                    parts.push(`Brain Memories:\n${memResult.matchedBrain.join('\n')}`);
                 }
                 if (memResult.matchedDms.length > 0) {
-                    parts.push(`Matching DM History:\n${memResult.matchedDms.map(d => `[DM ${new Date(d.timestamp).toLocaleDateString('en-IN')}] ${d.role}: ${d.content}`).join('\n')}`);
-                } else if (/\b(dm|dms|direct|private|inbox)\b/i.test(args.query || '') && memResult.recentDms.length > 0) {
+                    parts.push(`DM History (${memResult.totalDms} total DMs stored):\n${memResult.matchedDms.map(d => `[DM ${new Date(d.timestamp).toLocaleDateString('en-IN')}] ${d.role}: ${d.content}`).join('\n')}`);
+                } else if (memResult.recentDms.length > 0 && (isLookingUpOtherUser || /\b(dm|dms|direct|private|inbox|all|memory)\b/i.test(args.query || 'all'))) {
                     parts.push(`Recent DM Messages (${memResult.totalDms} stored):\n${memResult.recentDms.map(d => `[DM ${new Date(d.timestamp).toLocaleDateString('en-IN')}] ${d.role}: ${d.content}`).join('\n')}`);
                 }
                 if (memResult.matchedServerTurns.length > 0) {
-                    parts.push(`Matching Past Server Conversations:\n${memResult.matchedServerTurns.map(s => `[${s.guildName || 'Server'} #${s.channelName || 'chat'}] ${s.role}: ${s.content}`).join('\n')}`);
+                    parts.push(`Past Server Conversations:\n${memResult.matchedServerTurns.map(s => `[${s.guildName || 'Server'} #${s.channelName || 'chat'}] ${s.role}: ${s.content}`).join('\n')}`);
                 }
-                if (parts.length === 0) {
-                    return `Searched deep memory for "${args.query}" — no specific matching memories found (${memResult.totalFacts} facts and ${memResult.totalDms} DMs stored for this user).`;
+                if (parts.length <= 1) {
+                    return `Searched deep memory for ${targetLabel} (query: "${args.query || 'all'}") — no memories saved yet (${memResult.totalFacts} facts and ${memResult.totalDms} DMs stored).`;
                 }
                 return parts.join('\n\n').slice(0, 3500);
             }
             case 'list_brain_memories': {
+                const requestedTarget = args.targetUserId ? resolveTargetUserId(args.targetUserId, message) : message.author.id;
+                const isOtherUser = requestedTarget && requestedTarget !== message.author.id;
+                if (isOtherUser) {
+                    const isAdmin = await isMessageAdmin(message);
+                    if (!isAdmin) {
+                        return 'ACCESS DENIED: Only server Administrators can view another user\'s brain memories.';
+                    }
+                }
+                const targetId = requestedTarget || message.author.id;
                 if (args.scope === 'all') {
-                    const userM = db.getBrainMemories('user', message.author.id);
+                    const userM = db.getBrainMemories('user', targetId);
                     const serverM = message.guild ? db.getBrainMemories('server', message.guild.id) : [];
                     const globalM = db.getBrainMemories('global', null);
                     
                     let out = "🧠 **My Stored Brain Memories:**\n\n";
                     if (globalM.length > 0) out += `**[Global]:**\n${globalM.map(m => `• ${m.content}`).join('\n')}\n\n`;
                     if (serverM.length > 0) out += `**[Server]:**\n${serverM.map(m => `• ${m.content}`).join('\n')}\n\n`;
-                    if (userM.length > 0) out += `**[User (${message.author.username})]:**\n${userM.map(m => `• ${m.content}`).join('\n')}\n\n`;
+                    if (userM.length > 0) out += `**[User (<@${targetId}>)]:**\n${userM.map(m => `• ${m.content}`).join('\n')}\n\n`;
                     
                     if (globalM.length === 0 && serverM.length === 0 && userM.length === 0) {
                         return "My brain is currently empty! 🌱";
                     }
                     return out.trim();
                 } else {
-                    const scopeId = args.scope === 'user' ? message.author.id : (args.scope === 'server' ? message.guild?.id : null);
+                    const scopeId = args.scope === 'user' ? targetId : (args.scope === 'server' ? message.guild?.id : null);
                     const list = db.getBrainMemories(args.scope, scopeId);
                     if (list.length === 0) {
                         return `I have no memories stored in the ${args.scope} scope. 🌱`;
                     }
-                    const scopeLabel = args.scope === 'user' ? `User (${message.author.username})` : (args.scope === 'server' ? 'Server' : 'Global');
+                    const scopeLabel = args.scope === 'user' ? `User (<@${targetId}>)` : (args.scope === 'server' ? 'Server' : 'Global');
                     return `🧠 **My Stored ${scopeLabel} Memories:**\n\n` + list.map(m => `• ${m.content}`).join('\n');
                 }
             }

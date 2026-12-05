@@ -513,13 +513,15 @@ module.exports = async function onMessageCreate(message) {
             return args.shift() || null;
           },
           getUser: (name) => {
-            if (!args[0]) return null;
-            const match = args[0].match(/(?:<@!?)?(\d{17,20})>?/);
-            if (match) {
-              args.shift();
-              return message.client.users.cache.get(match[1]) || null;
+            if (args[0]) {
+              const match = args[0].match(/(?:<@!?)?(\d{17,20})>?/);
+              if (match) {
+                args.shift();
+                return message.client.users.cache.get(match[1]) || null;
+              }
             }
-            return null;
+            const mentioned = message.mentions.users.find(u => u.id !== message.client.user.id);
+            return mentioned || null;
           },
           getChannel: (name) => {
             if (!args[0]) return null;
@@ -1109,12 +1111,35 @@ module.exports = async function onMessageCreate(message) {
       return true;
     });
 
-    const isUserAdmin = Boolean(
+    let isUserAdmin = Boolean(
       message.member && (
         message.member.permissions.has(PermissionFlagsBits.Administrator) ||
         (message.guild && db.getGuildConfig(message.guild.id)?.adminRoleId && message.member.roles.cache.has(db.getGuildConfig(message.guild.id).adminRoleId))
       )
     );
+    if (!message.guild && process.env.GUILD_ID) {
+      const homeGuild = message.client.guilds.cache.get(process.env.GUILD_ID);
+      if (homeGuild) {
+        const homeMember = homeGuild.members.cache.get(message.author.id)
+          || await homeGuild.members.fetch(message.author.id).catch(() => null);
+        if (homeMember) {
+          isUserAdmin = Boolean(
+            homeMember.permissions.has(PermissionFlagsBits.Administrator) ||
+            (db.getGuildConfig(homeGuild.id)?.adminRoleId && homeMember.roles.cache.has(db.getGuildConfig(homeGuild.id).adminRoleId))
+          );
+        }
+      }
+    }
+
+    // Check if user is asking about ANOTHER user's memory, profile, facts, or DMs
+    const mentionedOtherUser = message.mentions.users.find(u => u.id !== message.client.user.id && u.id !== message.author.id);
+    const asksMemoryKeywords = /\b(memory|memories|remember|facts?|profile|summary|dm|dms|direct\s+messages?|yaad|jaante|pata|bataya)\b/i.test(cleanPrompt);
+    const isAskingOtherUserMemory = Boolean(mentionedOtherUser && asksMemoryKeywords);
+
+    if (isAskingOtherUserMemory && !isUserAdmin) {
+      if (message.client.setActivity) message.client.setActivity(false);
+      return message.reply("Arre bhai privacy rules! 🔒 Kisi aur ki memory, facts, ya DMs sirf server ke **Admins** hi dekh sakte hain!").catch(() => {});
+    }
 
     let musicContextPrompt = "";
     if (message.guild) {
@@ -1178,8 +1203,8 @@ CRITICAL FORMATTING RULE (NO BOT-LIKE LISTS / NO DASHES):
 
 USER PERMISSIONS & ACCESS CONTROL:
 - Current user talking to you: @${message.author.username} (Role: ${isUserAdmin ? "ADMINISTRATOR" : "REGULAR MEMBER"}).
-- Regular members CANNOT use admin commands (coins, timeouts, bans, kicks). If a regular member begs you for coins or to ban someone, tease them in Hinglish: "Arre bhai mere paas khazana nahi hai 😂, ye sab sirf server ke admins kar sakte hain!"
-- If an Administrator asks for admin tasks, get it done right away with zero fuss.
+- Regular members CANNOT use admin commands (coins, timeouts, bans, kicks) AND CANNOT view another user's saved memory, profile, facts, or DMs. If a regular member asks for someone else's memory or DMs, politely refuse in Hinglish!
+- If an Administrator asks for admin tasks OR asks about another user's memory/DMs/profile (e.g. "show @user's memory", "what do you remember about @user?"), get it done right away: call 'recall_memory' with 'targetUserId' set to that user's Discord ID (or username) and 'query' set to "all" (or their topic)!
 
 MANDATORY REAL-TIME SEARCH (MOVIES, CRICKET, NEWS & CURRENT EVENTS):
 - Your internal training cutoff is in the past! For ANY question about:
@@ -1264,7 +1289,7 @@ Do not include any <think> reasoning tags or internal system thoughts in your ou
         // Only pass tools to models that support them
         if (supportsTools) {
           requestBody.tools = dynamicTools;
-          if (isCurrentEventOrMovieQuery(prompt) || isMusicQuery(prompt)) {
+          if (isCurrentEventOrMovieQuery(prompt) || isMusicQuery(prompt) || (isUserAdmin && isAskingOtherUserMemory)) {
             requestBody.tool_choice = "required";
           } else {
             requestBody.tool_choice = "auto";

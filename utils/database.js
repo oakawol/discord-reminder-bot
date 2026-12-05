@@ -632,7 +632,13 @@ function searchUserMemory(userId, query, guildId = null) {
     const conversations = getUserConversation(userId, 120);
     const brainMemories = getAllRelevantBrainMemories(userId, guildId);
 
-    const stopWords = new Set(['what', 'when', 'where', 'which', 'about', 'that', 'this', 'with', 'from', 'have', 'remember', 'told', 'said', 'mera', 'meri', 'mere', 'maine', 'tumhe', 'kya', 'tha', 'thi', 'the', 'hai', 'aur', 'mein', 'bata', 'batao', 'kuch']);
+    const stopWords = new Set([
+        'what', 'when', 'where', 'which', 'about', 'that', 'this', 'with', 'from', 'have',
+        'remember', 'told', 'said', 'mera', 'meri', 'mere', 'maine', 'tumhe', 'kya', 'tha',
+        'thi', 'the', 'hai', 'aur', 'mein', 'bata', 'batao', 'kuch', 'all', 'everything',
+        'memory', 'memories', 'profile', 'summary', 'facts', 'fact', 'know', 'details',
+        'info', 'information', 'someone', 'user', 'show', 'check', 'view', 'his', 'her', 'their'
+    ]);
     const keywords = String(query || '')
         .toLowerCase()
         .replace(/[^a-z0-9\s]/g, ' ')
@@ -650,18 +656,22 @@ function searchUserMemory(userId, query, guildId = null) {
         return score;
     };
 
-    const matchedFacts = (profile.facts || [])
-        .map((f) => ({ text: f, score: matchScore(f) }))
-        .filter((x) => x.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 20)
-        .map((x) => x.text);
+    const isBroad = keywords.length === 0;
+    const allFacts = profile.facts || [];
+    const matchedFacts = isBroad
+        ? allFacts.slice(-25)
+        : allFacts
+            .map((f) => ({ text: f, score: matchScore(f) }))
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 20)
+            .map((x) => x.text);
 
     const matchedBrain = brainMemories
         .map((m) => ({ text: `[${m.scope}] ${m.content}`, score: matchScore(m.content) }))
         .filter((x) => x.score > 0)
         .sort((a, b) => b.score - a.score)
-        .slice(0, 15)
+        .slice(-15)
         .map((x) => x.text);
 
     const matchedDms = dmHistory
