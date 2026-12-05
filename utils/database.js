@@ -29,6 +29,7 @@ const defaultSchema = {
     brain_memories: [],
     user_profiles: {},
     user_conversations: {},
+    user_dm_history: {},
     upi: {},
     task_pings: {},
 };
@@ -54,6 +55,7 @@ function loadDatabase() {
                 brain_memories: parsed.brain_memories || [],
                 user_profiles: parsed.user_profiles || {},
                 user_conversations: parsed.user_conversations || {},
+                user_dm_history: parsed.user_dm_history || {},
                 upi: parsed.upi || {},
                 task_pings: parsed.task_pings || {},
             };
@@ -417,22 +419,47 @@ function updateUserProfile(userId, updates = {}) {
     return profile;
 }
 
+function normalizeFactText(text) {
+    return String(text || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
 function addUserFact(userId, fact) {
     const profile = getUserProfile(userId);
-    const cleanFact = (fact || '').trim();
+    const cleanFact = String(fact || '').trim().slice(0, 220);
     if (!cleanFact) return profile;
 
     if (!Array.isArray(profile.facts)) profile.facts = [];
 
+    const normNew = normalizeFactText(cleanFact);
+    if (!normNew) return profile;
+
     // Avoid exact or near duplicates
-    if (!profile.facts.some(f => f.toLowerCase() === cleanFact.toLowerCase())) {
+    const isDuplicate = profile.facts.some((f) => {
+        const normOld = normalizeFactText(f);
+        return normOld === normNew || (normOld.length > 12 && normNew.length > 12 && (normOld.includes(normNew) || normNew.includes(normOld)));
+    });
+
+    if (!isDuplicate) {
         profile.facts.push(cleanFact);
-        // Keep up to 30 facts max
-        if (profile.facts.length > 30) {
+        // Keep up to 150 facts max for rich long-term memory
+        if (profile.facts.length > 150) {
             profile.facts.shift();
         }
         profile.updatedAt = Date.now();
         scheduleSave();
+    }
+    return profile;
+}
+
+function addUserFactsBatch(userId, facts = []) {
+    if (!Array.isArray(facts) || facts.length === 0) return getUserProfile(userId);
+    let profile = getUserProfile(userId);
+    for (const f of facts) {
+        profile = addUserFact(userId, f);
     }
     return profile;
 }
@@ -496,25 +523,171 @@ function getUserMusicTaste(userId) {
     return { topArtists, recentSongs };
 }
 
-function getUserConversation(userId, limit = 20) {
+function getUserConversation(userId, limit = 30) {
     const history = db.user_conversations[userId] || [];
     return history.slice(-limit);
 }
 
-function appendUserConversation(userId, role, content) {
+function getUserDmHistory(userId, limit = 30) {
+    if (!db.user_dm_history) db.user_dm_history = {};
+    const dmHistory = db.user_dm_history[userId] || [];
+    return dmHistory.slice(-limit);
+}
+
+function appendUserConversation(userId, role, content, meta = {}) {
+    const text = String(content || '').trim();
+    if (!text) return;
+    const clipped = text.length > 700 ? text.slice(0, 697) + '...' : text;
+    const entry = {
+        role,
+        content: clipped,
+        source: meta.source || 'server',
+        guildName: meta.guildName || null,
+        channelName: meta.channelName || null,
+        messageId: meta.messageId || null,
+        timestamp: meta.timestamp || Date.now(),
+    };
+
     if (!db.user_conversations[userId]) {
         db.user_conversations[userId] = [];
     }
-    db.user_conversations[userId].push({
-        role,
-        content: String(content || '').trim(),
-        timestamp: Date.now(),
-    });
-    // Keep last 40 turns in persistent history
-    if (db.user_conversations[userId].length > 40) {
-        db.user_conversations[userId] = db.user_conversations[userId].slice(-40);
+    const conv = db.user_conversations[userId];
+    const isDuplicateConv = entry.messageId
+        ? conv.some((m) => m.messageId === entry.messageId && m.role === entry.role)
+        : (conv.length > 0 && conv[conv.length - 1].role === entry.role && conv[conv.length - 1].content === entry.content && (entry.timestamp - conv[conv.length - 1].timestamp) < 5000);
+
+    if (!isDuplicateConv) {
+        conv.push(entry);
+        // Keep last 120 turns in persistent cross-session history
+        if (conv.length > 120) {
+            db.user_conversations[userId] = conv.slice(-120);
+        }
     }
+
+    // Dedicated persistent DM store so server spam never evicts DM memories
+    if (entry.source === 'dm') {
+        if (!db.user_dm_history) db.user_dm_history = {};
+        if (!db.user_dm_history[userId]) {
+            db.user_dm_history[userId] = [];
+        }
+        const dmList = db.user_dm_history[userId];
+        const isDuplicateDm = entry.messageId
+            ? dmList.some((m) => m.messageId === entry.messageId && m.role === entry.role)
+            : (dmList.length > 0 && dmList[dmList.length - 1].role === entry.role && dmList[dmList.length - 1].content === entry.content && (entry.timestamp - dmList[dmList.length - 1].timestamp) < 5000);
+
+        if (!isDuplicateDm) {
+            dmList.push(entry);
+            if (dmList.length > 150) {
+                db.user_dm_history[userId] = dmList.slice(-150);
+            }
+        }
+    }
+
     scheduleSave();
+}
+
+function backfillUserDmHistory(userId, turns = []) {
+    if (!Array.isArray(turns) || turns.length === 0) return;
+    if (!db.user_dm_history) db.user_dm_history = {};
+    if (!db.user_dm_history[userId]) db.user_dm_history[userId] = [];
+
+    const dmList = db.user_dm_history[userId];
+    let changed = false;
+
+    for (const t of turns) {
+        const text = String(t.content || '').trim();
+        if (!text) continue;
+        const clipped = text.length > 700 ? text.slice(0, 697) + '...' : text;
+        const ts = t.timestamp || Date.now();
+        const exists = t.messageId
+            ? dmList.some((m) => m.messageId === t.messageId)
+            : dmList.some((m) => m.role === t.role && m.content === clipped && Math.abs((m.timestamp || 0) - ts) < 10000);
+
+        if (!exists) {
+            dmList.push({
+                role: t.role,
+                content: clipped,
+                source: 'dm',
+                guildName: null,
+                channelName: 'DM',
+                messageId: t.messageId || null,
+                timestamp: ts,
+            });
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        dmList.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+        if (dmList.length > 150) {
+            db.user_dm_history[userId] = dmList.slice(-150);
+        }
+        scheduleSave();
+    }
+}
+
+function searchUserMemory(userId, query, guildId = null) {
+    const profile = getUserProfile(userId);
+    const dmHistory = getUserDmHistory(userId, 150);
+    const conversations = getUserConversation(userId, 120);
+    const brainMemories = getAllRelevantBrainMemories(userId, guildId);
+
+    const stopWords = new Set(['what', 'when', 'where', 'which', 'about', 'that', 'this', 'with', 'from', 'have', 'remember', 'told', 'said', 'mera', 'meri', 'mere', 'maine', 'tumhe', 'kya', 'tha', 'thi', 'the', 'hai', 'aur', 'mein', 'bata', 'batao', 'kuch']);
+    const keywords = String(query || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !stopWords.has(w));
+
+    const matchScore = (text) => {
+        if (!text) return 0;
+        if (keywords.length === 0) return 1;
+        const lower = text.toLowerCase();
+        let score = 0;
+        for (const kw of keywords) {
+            if (lower.includes(kw)) score += 1;
+        }
+        return score;
+    };
+
+    const matchedFacts = (profile.facts || [])
+        .map((f) => ({ text: f, score: matchScore(f) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 20)
+        .map((x) => x.text);
+
+    const matchedBrain = brainMemories
+        .map((m) => ({ text: `[${m.scope}] ${m.content}`, score: matchScore(m.content) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 15)
+        .map((x) => x.text);
+
+    const matchedDms = dmHistory
+        .map((m) => ({ item: m, score: matchScore(m.content) }))
+        .filter((x) => x.score > 0)
+        .slice(-20)
+        .map((x) => x.item);
+
+    const matchedServerTurns = conversations
+        .filter((c) => c.source !== 'dm')
+        .map((m) => ({ item: m, score: matchScore(m.content) }))
+        .filter((x) => x.score > 0)
+        .slice(-15)
+        .map((x) => x.item);
+
+    return {
+        preferredName: profile.preferredName,
+        summary: profile.summary,
+        matchedFacts,
+        matchedBrain,
+        matchedDms,
+        matchedServerTurns,
+        recentDms: dmHistory.slice(-10),
+        totalFacts: (profile.facts || []).length,
+        totalDms: dmHistory.length,
+    };
 }
 
 function clearUserMemory(userId) {
@@ -525,6 +698,10 @@ function clearUserMemory(userId) {
     }
     if (db.user_conversations[userId]) {
         delete db.user_conversations[userId];
+        cleared = true;
+    }
+    if (db.user_dm_history && db.user_dm_history[userId]) {
+        delete db.user_dm_history[userId];
         cleared = true;
     }
     const prevBrainLen = db.brain_memories.length;
@@ -644,7 +821,8 @@ module.exports = {
     // Brain Memories
     addBrainMemory, deleteBrainMemoryByKeyword, getBrainMemories, getAllRelevantBrainMemories,
     // User Profile & Memory
-    getUserProfile, updateUserProfile, addUserFact, removeUserFact, getUserConversation, appendUserConversation, clearUserMemory,
+    getUserProfile, updateUserProfile, addUserFact, addUserFactsBatch, removeUserFact,
+    getUserConversation, appendUserConversation, getUserDmHistory, backfillUserDmHistory, searchUserMemory, clearUserMemory,
     recordUserMusicPlay, getUserMusicTaste,
     // UPI
     setUpi, getUpi, deleteUpi, getAllUpi,

@@ -171,8 +171,8 @@ function isCurrentEventOrMovieQuery(text) {
 function isMusicQuery(text) {
   if (!text) return false;
   const t = text.toLowerCase();
-  // Non-music keywords guarantee FALSE (economy, admin, reminders, tasks, moderation, tickets)
-  if (/\b(coins?|money|rupees?|rupaye?|paise?|cash|bal|balance|wallet|remind|reminder|timer|task|taskping|role|roles|verify|verification|timeout|ban|kick|ticket|tickets|panel|close|memory|cooldown|cd)\b/i.test(t)) {
+  // Non-music keywords guarantee FALSE (economy, admin, reminders, tasks, moderation, tickets, memory, games)
+  if (/\b(coins?|money|rupees?|rupaye?|paise?|cash|bal|balance|wallet|remind|reminder|timer|task|taskping|role|roles|verify|verification|timeout|ban|kick|ticket|tickets|panel|close|memory|cooldown|cd|remember|forget|yaad|profile|dm|dms|valorant|bgmi|pubg|gta|csgo|cs2|minecraft|chess|football|cricket|fifa|game|games|cod|roblox|fortnite)\b/i.test(t)) {
     return false;
   }
   // Explicit music keywords
@@ -184,10 +184,198 @@ function isMusicQuery(text) {
     return true;
   }
   // Music-specific phrases
-  if (/\b(play\s+\w+|queue\s+\w+|vibe\s+dj)\b/i.test(t)) {
+  if (/^(?:play|queue)\s+\w+/i.test(t) || /\b(?:vibe\s+dj|queue\s+\w+)\b/i.test(t)) {
     return true;
   }
   return false;
+}
+
+// Per-user background memory extraction lock to avoid summary race conditions
+const memoryExtractionInFlight = new Map();
+
+function persistUserTurn(message, userPrompt, botReply) {
+  const isDM = !message.guild;
+  const meta = {
+    source: isDM ? "dm" : "server",
+    guildName: message.guild?.name || null,
+    channelName: isDM ? "DM" : (message.channel?.name || null),
+  };
+  if (userPrompt) {
+    db.appendUserConversation(message.author.id, "user", `${message.author.username}: ${userPrompt}`, {
+      ...meta,
+      messageId: message.id,
+      timestamp: message.createdTimestamp || Date.now(),
+    });
+  }
+  if (botReply) {
+    db.appendUserConversation(message.author.id, "assistant", botReply, {
+      ...meta,
+      timestamp: Date.now(),
+    });
+  }
+}
+
+function fallbackExtractFacts(userId, prompt) {
+  if (!prompt || prompt.length < 6) return;
+  const nameIntroMatch = prompt.match(/\b(?:my name is|call me|i go by|i'm called|im called|mera naam)\s+([A-Za-z0-9_-]{2,20})\b/i);
+  if (nameIntroMatch) {
+    db.updateUserProfile(userId, { preferredName: nameIntroMatch[1] });
+  }
+
+  const explicitRemember = prompt.match(/(?:remember\s+(?:that\s+)?|yaad\s+rakhna\s+(?:ki\s+)?|bhoolna\s+mat\s+(?:ki\s+)?|note\s+this[:\s]+)(.{4,180})/i);
+  if (explicitRemember) {
+    db.addUserFact(userId, explicitRemember[1].trim());
+  }
+
+  const locationMatch = prompt.match(/\b(?:i live in|i am from|i'm from|im from|main\s+.{0,15}\brehta\s+hu\s+in)\s+([A-Za-z0-9 ,.-]{2,40})/i);
+  if (locationMatch) {
+    db.addUserFact(userId, `Lives in / is from ${locationMatch[1].trim()}`);
+  }
+
+  const bdayMatch = prompt.match(/\b(?:my birthday is(?: on)?|mera\s+(?:birthday|bday)\s+(?:hai\s+)?(?:on\s+)?)\s*([A-Za-z0-9 ,./-]{3,30})/i);
+  if (bdayMatch) {
+    db.addUserFact(userId, `Birthday is ${bdayMatch[1].trim()}`);
+  }
+}
+
+async function extractAndPersistUserMemory(user, userPrompt, botReply, isDM) {
+  if (!user || !userPrompt) return;
+  fallbackExtractFacts(user.id, userPrompt);
+
+  const trimmed = userPrompt.trim();
+  const isTrivial = !isDM && trimmed.length < 14;
+  const isPureGreetingOrCmd = /^(?:hi+|hello+|hey+|hlo+|ok+|okay+|haan+|hm+|yes|no|nah|lol|lmao|bruh|skip|pause|resume|stop|thanks|thx|bye|gn|gm)[!.?]*$/i.test(trimmed);
+  if (isTrivial || isPureGreetingOrCmd) return;
+
+  // Serialize extraction per user so rolling summary never overwrites with stale state
+  const prevPromise = memoryExtractionInFlight.get(user.id) || Promise.resolve();
+  const nextPromise = prevPromise.then(async () => {
+    const profile = db.getUserProfile(user.id);
+    const recentFacts = (profile.facts || []).slice(-20);
+    const existingSummary = profile.summary || "None yet.";
+
+    const extractorModels = [
+      { provider: "gemini", model: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite" },
+      { provider: "gemini", model: "gemini-2.5-flash" },
+      { provider: "groq", model: "llama-3.1-8b-instant" },
+      { provider: "groq", model: "openai/gpt-oss-20b" },
+      { provider: "openrouter", model: "google/gemini-2.5-flash" },
+      { provider: "pollinations", model: "openai-fast" },
+    ];
+
+    const extractionPrompt = `You are a persistent memory manager for a Discord bot.
+Analyze this ${isDM ? "PRIVATE DM" : "SERVER"} interaction with user "${user.username}" and extract ANYTHING worth remembering long-term so the bot remembers most things about them across DMs and servers.
+
+EXISTING KNOWN SUMMARY:
+${existingSummary}
+
+EXISTING RECENT FACTS:
+${recentFacts.length > 0 ? recentFacts.map(f => `- ${f}`).join("\n") : "None yet."}
+
+NEW INTERACTION:
+User (${user.username}): ${trimmed.slice(0, 700)}
+Bot replied: ${String(botReply || "").slice(0, 400)}
+
+Return STRICT JSON ONLY (no markdown, no explanation) with this schema:
+{
+  "preferredName": string or null (only if user clearly stated their real name or nickname here),
+  "newFacts": string[] (concise 3rd-person facts about the user, preferences, relationships, location, job/college, hobbies, games, pets, exams/plans/dates, projects, opinions, feelings, or anything shared in DM. Empty [] if nothing factual/personal was shared. Do NOT repeat existing facts),
+  "updatedSummary": string or null (a rich 3-6 sentence rolling summary merging EXISTING KNOWN SUMMARY with any important new context; return null if nothing changed enough to update)
+}`;
+
+    for (const { provider, model } of extractorModels) {
+      const { url, key } = getProviderConfig(provider);
+      if (!url || !key) continue;
+
+      try {
+        const headers = {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${key}`,
+        };
+        if (provider === "openrouter") {
+          headers["HTTP-Referer"] = "https://github.com/toodos/discord-reminder-bot";
+          headers["X-Title"] = "Oakawol Bot";
+        }
+
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 10000);
+        const res = await fetch(url, {
+          method: "POST",
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            model,
+            messages: [{ role: "user", content: extractionPrompt }],
+            max_tokens: 450,
+            temperature: 0.2,
+          }),
+        }).finally(() => clearTimeout(timeout));
+
+        if (!res.ok) continue;
+        const data = await res.json();
+        let raw = data.choices?.[0]?.message?.content || "";
+        raw = raw.replace(/```json\s*/gi, "").replace(/```/g, "").trim();
+        const jsonMatch = raw.match(/\{[\s\S]*\}/);
+        if (!jsonMatch) continue;
+
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (parsed.preferredName && typeof parsed.preferredName === "string" && parsed.preferredName.trim().length >= 2) {
+          db.updateUserProfile(user.id, { preferredName: parsed.preferredName.trim().slice(0, 30) });
+        }
+        if (Array.isArray(parsed.newFacts) && parsed.newFacts.length > 0) {
+          const cleanFacts = parsed.newFacts
+            .filter(f => typeof f === "string" && f.trim().length >= 4)
+            .slice(0, 8);
+          if (cleanFacts.length > 0) {
+            db.addUserFactsBatch(user.id, cleanFacts);
+          }
+        }
+        if (parsed.updatedSummary && typeof parsed.updatedSummary === "string" && parsed.updatedSummary.trim().length >= 10) {
+          db.updateUserProfile(user.id, { summary: parsed.updatedSummary.trim().slice(0, 1200) });
+        }
+        break;
+      } catch (e) {
+        // Silent failover to next fast model
+      }
+    }
+  }).catch(() => {});
+
+  memoryExtractionInFlight.set(user.id, nextPromise);
+  nextPromise.finally(() => {
+    if (memoryExtractionInFlight.get(user.id) === nextPromise) {
+      memoryExtractionInFlight.delete(user.id);
+    }
+  });
+}
+
+function selectRelevantFacts(allFacts = [], currentPrompt = "", maxFacts = 45) {
+  if (!Array.isArray(allFacts) || allFacts.length === 0) return [];
+  if (allFacts.length <= maxFacts) return allFacts;
+
+  const keywords = currentPrompt
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter(w => w.length >= 3);
+
+  const selectedIndices = new Set();
+  if (keywords.length > 0) {
+    allFacts.forEach((fact, idx) => {
+      const lower = fact.toLowerCase();
+      if (keywords.some(kw => lower.includes(kw))) {
+        selectedIndices.add(idx);
+      }
+    });
+  }
+
+  for (let i = allFacts.length - 1; i >= 0 && selectedIndices.size < maxFacts; i--) {
+    selectedIndices.add(i);
+  }
+
+  return Array.from(selectedIndices)
+    .sort((a, b) => a - b)
+    .slice(0, maxFacts)
+    .map(idx => allFacts[idx]);
 }
 
 // Provider configurations and dynamic failover model hierarchy
@@ -263,6 +451,11 @@ function getProviderConfig(provider) {
 
 module.exports = async function onMessageCreate(message) {
   if (message.author.bot) return;
+
+  // Ensure partial DM channels are resolved cleanly
+  if (message.channel?.partial) {
+    await message.channel.fetch().catch(() => {});
+  }
 
   // ----- CHECK TASK PINGS -----
   // If this user has active task ping(s) in this channel, any response resolves/stops them.
@@ -362,6 +555,9 @@ module.exports = async function onMessageCreate(message) {
 
       try {
         await command.execute(mockInteraction);
+        if (!message.guild) {
+          persistUserTurn(message, message.content, `[Ran command !${commandName}]`);
+        }
         return;
       } catch (error) {
         console.error(`[Prefix Error] Error executing ${commandName}:`, error);
@@ -375,6 +571,9 @@ module.exports = async function onMessageCreate(message) {
 
   const isDM = !message.guild;
   const isChatRequest = isDM || message.mentions.has(message.client.user);
+
+  // If this is a DM prefix command that already executed above, still log the DM message
+  // (Handled inside prefix command execution if isDM)
 
   // ----- TICKET LINK CHECKER -----
   if (!isDM) {
@@ -451,10 +650,10 @@ module.exports = async function onMessageCreate(message) {
   // Signal bot is busy → DND
   if (message.client.setActivity) message.client.setActivity(true);
 
-  // Automatic fast name detection heuristic (e.g. "my name is Alex", "call me Sam", "i go by Alex")
-  const nameIntroMatch = prompt.match(/\b(?:my name is|call me|i go by|i'm called|im called)\s+([A-Za-z0-9_-]{2,20})\b/i);
-  if (nameIntroMatch) {
-    db.updateUserProfile(message.author.id, { preferredName: nameIntroMatch[1] });
+  // Instant regex-based fact/name capture + immediately persist incoming DM messages
+  fallbackExtractFacts(message.author.id, prompt);
+  if (isDM) {
+    persistUserTurn(message, prompt, null);
   }
 
   // Calculate live Indian Standard Time (IST) clock
@@ -480,7 +679,7 @@ module.exports = async function onMessageCreate(message) {
 
   // Retrieve user profile and cross-session conversation memory
   const userProfile = db.getUserProfile(message.author.id);
-  const userConversationHistory = db.getUserConversation(message.author.id, 20);
+  const userConversationHistory = db.getUserConversation(message.author.id, 40);
 
   // Direct fast-path for live date, day, or time questions (100% accurate, 0ms latency, zero hallucination)
   const cleanPrompt = prompt.toLowerCase().replace(/[?!.,'"`]/g, "").trim();
@@ -505,8 +704,8 @@ module.exports = async function onMessageCreate(message) {
       quickReply = `Abhi Indian Standard Time ho raha hai **${indianTime} IST** ⏰ Mast chill maar ya kaam nipta le ${friendName}! 🤝`;
     }
 
-    db.appendUserConversation(message.author.id, "user", `${message.author.username}: ${prompt}`);
-    db.appendUserConversation(message.author.id, "assistant", quickReply);
+    persistUserTurn(message, prompt, quickReply);
+    void extractAndPersistUserMemory(message.author, prompt, quickReply, isDM).catch(() => {});
 
     return message.reply(quickReply).catch(() => {});
   }
@@ -736,25 +935,38 @@ module.exports = async function onMessageCreate(message) {
     }
   }
 
-  // Fetch conversation history for context (up to 20 messages for rich dialogue awareness)
+  // Fetch conversation history for context (up to 40 messages for rich dialogue awareness)
   let conversationHistory = [];
   try {
     const fetched = await message.channel.messages.fetch({ limit: 40 });
+    const dmBackfillTurns = [];
     
     Array.from(fetched.values()).forEach(msg => {
       if (msg.id === message.id) return;
       if (!msg.content) return;
-      if (msg.content.startsWith("!")) return;
+      if (msg.content.startsWith("!") && !isDM) return;
       
       let textContent = msg.content.replace(new RegExp(`<@!?${message.client.user.id}>`, "g"), "").trim();
       if (!textContent) return;
       
-      if (msg.author.id === message.client.user.id) {
-        conversationHistory.unshift({ role: "assistant", content: textContent });
-      } else {
-        conversationHistory.unshift({ role: "user", content: `${msg.author.username}: ${textContent}` });
+      const role = msg.author.id === message.client.user.id ? "assistant" : "user";
+      const contentStr = role === "assistant" ? textContent : `${msg.author.username}: ${textContent}`;
+
+      if (isDM) {
+        dmBackfillTurns.unshift({
+          role,
+          content: contentStr,
+          messageId: msg.id,
+          timestamp: msg.createdTimestamp || Date.now(),
+        });
       }
+
+      conversationHistory.unshift({ role, content: contentStr });
     });
+
+    if (isDM && dmBackfillTurns.length > 0) {
+      db.backfillUserDmHistory(message.author.id, dmBackfillTurns);
+    }
 
     if (conversationHistory.length > 30) {
       conversationHistory = conversationHistory.slice(conversationHistory.length - 30);
@@ -763,9 +975,17 @@ module.exports = async function onMessageCreate(message) {
     console.warn("Could not fetch conversation history:", error);
   }
 
-  // Include the last 20 messages for comprehensive context
+  // Include the last 20 messages for comprehensive context, falling back to stored DM/cross-session turns
   let activeHistory = conversationHistory.slice(-20);
-  if (activeHistory.length === 0 && userConversationHistory.length > 0) {
+  if (isDM && activeHistory.length < 10) {
+    const storedDms = db.getUserDmHistory(message.author.id, 25).map(turn => ({
+      role: turn.role,
+      content: turn.content,
+    }));
+    if (storedDms.length > activeHistory.length) {
+      activeHistory = storedDms.slice(-20);
+    }
+  } else if (activeHistory.length === 0 && userConversationHistory.length > 0) {
     activeHistory = userConversationHistory.slice(-20).map(turn => ({
       role: turn.role,
       content: turn.content,
@@ -791,25 +1011,45 @@ module.exports = async function onMessageCreate(message) {
     let memoryPrompt = "";
     if (brainMemories && brainMemories.length > 0) {
       memoryPrompt = "\n\n--- LONG-TERM MEMORY (BRAIN) ---\n" + 
-        brainMemories.map(m => {
+        brainMemories.slice(-30).map(m => {
           const scopeLabel = m.scope === 'user' ? `User ${message.author.username}` : (m.scope === 'server' ? 'Server' : 'Global');
           return `[${scopeLabel}]: ${m.content}`;
         }).join('\n') +
         "\n---------------------------------";
     }
 
-    // Build user profile text
-    let userProfilePrompt = `\n\n--- USER PROFILE & MEMORY (@${message.author.username}) ---`;
+    // Build rich user profile text including Facts, Summary, Music Taste, AND Cross-Session DM/Server Memory
+    const allFacts = userProfile.facts || [];
+    const relevantFacts = selectRelevantFacts(allFacts, prompt, 45);
+    const dmHistoryForUser = db.getUserDmHistory(message.author.id, 18);
+
+    let userProfilePrompt = `\n\n--- USER PROFILE & PERSISTENT MEMORY (@${message.author.username}) ---`;
+    userProfilePrompt += `\nCurrent Channel Type: ${isDM ? "PRIVATE DIRECT MESSAGE (DM)" : `Server Channel (#${message.channel?.name || "chat"} in ${message.guild?.name || "Server"})`}`;
     userProfilePrompt += `\nDiscord Username: ${message.author.username} (ID: ${message.author.id})`;
     if (userProfile.preferredName) {
       userProfilePrompt += `\nPreferred Name: ${userProfile.preferredName} (Always greet and refer to them as ${userProfile.preferredName}!)`;
     }
-    if (userProfile.facts && userProfile.facts.length > 0) {
-      userProfilePrompt += `\nKnown Facts & Details about ${userProfile.preferredName || message.author.username}:\n` +
-        userProfile.facts.map(f => `• ${f}`).join('\n');
-    }
     if (userProfile.summary) {
-      userProfilePrompt += `\nSummary of Past Conversations:\n${userProfile.summary}`;
+      userProfilePrompt += `\nLong-Term Memory Summary of ${userProfile.preferredName || message.author.username}:\n${userProfile.summary}`;
+    }
+    if (relevantFacts.length > 0) {
+      userProfilePrompt += `\nKnown Facts & Details (${relevantFacts.length}${allFacts.length > relevantFacts.length ? ` of ${allFacts.length} total — use 'recall_memory' tool if you need older details` : ''}):\n` +
+        relevantFacts.map(f => `• ${f}`).join('\n');
+    }
+    if (!isDM && dmHistoryForUser.length > 0) {
+      userProfilePrompt += `\n\n--- RECENT DIRECT MESSAGES (DMs) WITH @${message.author.username} ---\n` +
+        `(You remember what ${userProfile.preferredName || message.author.username} told you in DMs! Use this naturally if relevant or when they ask what you remember about them or their DMs.)\n` +
+        dmHistoryForUser.map(d => {
+          const dt = d.timestamp ? new Date(d.timestamp).toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short" }) : "DM";
+          const speaker = d.role === "assistant" ? "You" : (userProfile.preferredName || message.author.username);
+          return `[DM ${dt}] ${speaker}: ${d.content}`;
+        }).join('\n');
+    } else if (isDM) {
+      const recentServerTurns = userConversationHistory.filter(t => t.source !== 'dm').slice(-10);
+      if (recentServerTurns.length > 0) {
+        userProfilePrompt += `\n\n--- RECENT SERVER CHATS WITH @${message.author.username} ---\n` +
+          recentServerTurns.map(s => `[${s.guildName || 'Server'} #${s.channelName || 'chat'}] ${s.role === 'assistant' ? 'You' : message.author.username}: ${s.content}`).join('\n');
+      }
     }
     const userTaste = db.getUserMusicTaste(message.author.id);
     const userTasteArtists = userTaste.topArtists?.length > 0 ? userTaste.topArtists.join(", ") : "Exploring new music";
@@ -959,10 +1199,11 @@ EXTERNAL APIS & TOOLS:
 - Web Intelligence & Tavily: You have live search via 'tavily_search', 'search_google', 'fetch_webpage', 'search_reddit', and 'get_crypto_price'. Always search if someone asks about live events, cricket, sports, recent drama, or current facts!${userProfilePrompt}${memoryPrompt}
 
 MEMORY & PERSONAL CONNECTION:
-- You have persistent memory across all Discord servers and DMs! You actually remember your Indian homies and past talks.
+- You have deep persistent memory across ALL Discord servers and PRIVATE DMs! You genuinely remember your Indian homies, their DMs, their life updates, projects, preferences, inside jokes, and past talks.
 - If they tell you their name or nickname, remember it with 'set_user_name'.
-- If they share hobbies, gaming tags, or facts about themselves, save it with 'remember_fact' (scope 'user').
-- Naturally reference what you remember about them in Hinglish (e.g., "aur bhai, tera coding project kaisa chal raha hai?").
+- If they explicitly ask you to remember something or share an important detail, save it with 'remember_fact' (scope 'user').
+- If they ask "what did I tell you in DM?", "do you remember...", or mention an older topic not shown above, call 'recall_memory' to search ALL stored DMs, server logs, facts, and summaries!
+- Naturally reference what you remember about them in Hinglish (e.g., "aur bhai, tera coding project kaisa chal raha hai?"). When replying in a public server channel, be smart and respectful with sensitive DM topics unless the user brings them up or asks what you remember.
 
 Available bot commands (use via cmd_ tools):
 - cmd_add_money / cmd_remove_money: Manage a user's server balance (Admin only). Pass args as "<number> <userId>"
@@ -1378,6 +1619,10 @@ FORMATTING RULES:
       reply === "COMMAND_EXECUTED_SILENTLY" ||
       reply.trim().toUpperCase() === "IGNORE"
     ) {
+      if (reply === "COMMAND_EXECUTED_SILENTLY") {
+        persistUserTurn(message, prompt, "[Executed command/action]");
+        void extractAndPersistUserMemory(message.author, prompt, "", isDM).catch(() => {});
+      }
       if (message.client.setActivity) message.client.setActivity(false);
       return;
     }
@@ -1406,9 +1651,9 @@ FORMATTING RULES:
     }
     const result = await message.reply(reply).catch(() => {});
     if (result) {
-      // Persist dialogue turns to cross-session user memory
-      db.appendUserConversation(message.author.id, "user", `${message.author.username}: ${prompt}`);
-      db.appendUserConversation(message.author.id, "assistant", reply);
+      // Persist dialogue turns to cross-session user memory + DM archive, and extract facts in background
+      persistUserTurn(message, prompt, reply);
+      void extractAndPersistUserMemory(message.author, prompt, reply, isDM).catch(() => {});
     }
     if (message.client.setActivity) message.client.setActivity(false);
     return result;

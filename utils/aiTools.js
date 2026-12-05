@@ -790,6 +790,20 @@ const aiToolDefinitions = [
             }
         }
     },
+    {
+        type: 'function',
+        function: {
+            name: 'recall_memory',
+            description: 'Searches deep long-term memory for the current user across ALL past DMs, server conversations, saved facts, and profile summaries. Use this whenever the user asks "what did I tell you", "do you remember", "check our DMs", or references an older topic.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    query: { type: 'string', description: 'Topic or keywords to search for (e.g. "exam", "girlfriend", "dm", "project", "birthday")' }
+                },
+                required: ['query']
+            }
+        }
+    },
     // ---- WEBPAGE READER ----
     {
         type: 'function',
@@ -1651,23 +1665,59 @@ async function executeTool(tName, args, message) {
                 return `Got it! I will remember to call you ${args.name}! ✨`;
             }
             case 'remember_fact': {
-                const scopeId = args.scope === 'user' ? message.author.id : (args.scope === 'server' ? message.guild?.id : null);
-                db.addBrainMemory(args.scope, scopeId, args.fact);
-                if (args.scope === 'user') {
+                let effectiveScope = args.scope || 'user';
+                if (effectiveScope === 'server' && !message.guild) {
+                    effectiveScope = 'user';
+                }
+                const scopeId = effectiveScope === 'user' ? message.author.id : (effectiveScope === 'server' ? message.guild?.id : null);
+                db.addBrainMemory(effectiveScope, scopeId, args.fact);
+                if (effectiveScope === 'user') {
                     db.addUserFact(message.author.id, args.fact);
                 }
-                return `Successfully saved to ${args.scope} long-term memory! 🧠✨`;
+                return `Successfully saved to ${effectiveScope} long-term memory! 🧠✨`;
             }
             case 'forget_fact': {
-                const scopeId = args.scope === 'user' ? message.author.id : (args.scope === 'server' ? message.guild?.id : null);
-                const deleted = db.deleteBrainMemoryByKeyword(args.scope, scopeId, args.keyword);
-                if (args.scope === 'user') {
+                let effectiveScope = args.scope || 'user';
+                if (effectiveScope === 'server' && !message.guild) {
+                    effectiveScope = 'user';
+                }
+                const scopeId = effectiveScope === 'user' ? message.author.id : (effectiveScope === 'server' ? message.guild?.id : null);
+                const deleted = db.deleteBrainMemoryByKeyword(effectiveScope, scopeId, args.keyword);
+                if (effectiveScope === 'user') {
                     db.removeUserFact(message.author.id, args.keyword);
                 }
                 if (deleted.changes === 0) {
-                    return `I couldn't find any memories in the ${args.scope} scope matching "${args.keyword}". 🧊`;
+                    return `I couldn't find any memories in the ${effectiveScope} scope matching "${args.keyword}". 🧊`;
                 }
-                return `Successfully deleted ${deleted.changes} matching memories from ${args.scope} scope! 🗑️✨`;
+                return `Successfully deleted ${deleted.changes} matching memories from ${effectiveScope} scope! 🗑️✨`;
+            }
+            case 'recall_memory': {
+                const memResult = db.searchUserMemory(message.author.id, args.query || '', message.guild?.id || null);
+                const parts = [];
+                if (memResult.preferredName) {
+                    parts.push(`Preferred Name: ${memResult.preferredName}`);
+                }
+                if (memResult.summary) {
+                    parts.push(`Long-Term Summary:\n${memResult.summary}`);
+                }
+                if (memResult.matchedFacts.length > 0) {
+                    parts.push(`Matching Saved Facts (${memResult.totalFacts} total):\n${memResult.matchedFacts.map(f => `• ${f}`).join('\n')}`);
+                }
+                if (memResult.matchedBrain.length > 0) {
+                    parts.push(`Matching Brain Memories:\n${memResult.matchedBrain.join('\n')}`);
+                }
+                if (memResult.matchedDms.length > 0) {
+                    parts.push(`Matching DM History:\n${memResult.matchedDms.map(d => `[DM ${new Date(d.timestamp).toLocaleDateString('en-IN')}] ${d.role}: ${d.content}`).join('\n')}`);
+                } else if (/\b(dm|dms|direct|private|inbox)\b/i.test(args.query || '') && memResult.recentDms.length > 0) {
+                    parts.push(`Recent DM Messages (${memResult.totalDms} stored):\n${memResult.recentDms.map(d => `[DM ${new Date(d.timestamp).toLocaleDateString('en-IN')}] ${d.role}: ${d.content}`).join('\n')}`);
+                }
+                if (memResult.matchedServerTurns.length > 0) {
+                    parts.push(`Matching Past Server Conversations:\n${memResult.matchedServerTurns.map(s => `[${s.guildName || 'Server'} #${s.channelName || 'chat'}] ${s.role}: ${s.content}`).join('\n')}`);
+                }
+                if (parts.length === 0) {
+                    return `Searched deep memory for "${args.query}" — no specific matching memories found (${memResult.totalFacts} facts and ${memResult.totalDms} DMs stored for this user).`;
+                }
+                return parts.join('\n\n').slice(0, 3500);
             }
             case 'list_brain_memories': {
                 if (args.scope === 'all') {

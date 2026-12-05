@@ -28,21 +28,29 @@ module.exports = {
 
     // Default: view profile
     const profile = db.getUserProfile(user.id);
-    const conversation = db.getUserConversation(user.id, 20);
+    const conversation = db.getUserConversation(user.id, 120);
+    const dmHistory = db.getUserDmHistory(user.id, 150);
 
     const preferredName = profile.preferredName || "*Not set yet (just tell me your name in chat!)*";
-    const factsList = (profile.facts && profile.facts.length > 0)
-      ? profile.facts.map((f, i) => `\`${i + 1}.\` ${f}`).join("\n")
-      : "*No specific facts stored yet. Tell me about your hobbies or interests!*";
+    const totalFacts = profile.facts ? profile.facts.length : 0;
+    const shownFacts = (profile.facts || []).slice(-15);
+    const factsList = shownFacts.length > 0
+      ? shownFacts.map((f, i) => `\`${i + 1}.\` ${f}`).join("\n") + (totalFacts > 15 ? `\n*...and ${totalFacts - 15} older facts saved in deep memory!*` : "")
+      : "*No specific facts stored yet. Just chat with me in DMs or servers!*";
+
+    const summaryText = profile.summary
+      ? `${profile.summary.slice(0, 500)}${profile.summary.length > 500 ? "..." : ""}`
+      : "*Building your summary automatically as we talk!*";
 
     const embed = new EmbedBuilder()
       .setColor(C.primary)
       .setTitle(`🧠  Memory Profile: ${user.username}`)
       .setDescription(
-        `Here is everything I automatically remember about you across all servers and DMs.\n\n` +
+        `Here is what I automatically remember about you across all servers and DMs.\n\n` +
         `**Preferred Name:**\n> **${preferredName}**\n\n` +
-        `**Known Facts & Preferences:**\n${factsList}\n\n` +
-        `**Stored Conversation Turns:** \`${conversation.length}\` messages in active memory\n\n` +
+        `**Memory Summary:**\n${summaryText}\n\n` +
+        `**Known Facts & Preferences (${totalFacts} saved):**\n${factsList}\n\n` +
+        `**Stored Memory Logs:** \`${conversation.length}\` total turns • \`${dmHistory.length}\` DM messages saved\n\n` +
         `*Tip: To wipe your memory, use \`/profile wipe\` or \`!forgetme\`.*`
       )
       .setFooter({ text: footerQuip("Personalized bot memory") })
