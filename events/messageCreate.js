@@ -193,6 +193,206 @@ function isMusicQuery(text) {
 // Per-user background memory extraction lock to avoid summary race conditions
 const memoryExtractionInFlight = new Map();
 
+// Always-on lightweight channel activity buffer for Gemma 4 31B passive watcher (bounded for 256MB RAM)
+const channelChatBuffers = new Map();
+
+function getWatcherModelList() {
+  return [
+    // Primary: Google AI Studio Gemma 4 31B (14.4K RPD free tier)
+    { provider: "gemini", model: process.env.GEMMA_WATCHER_MODEL || "gemma-4-31b-it" },
+    // OpenRouter free Gemma 4 fallbacks
+    { provider: "openrouter", model: "google/gemma-4-31b-it:free" },
+    { provider: "openrouter", model: "google/gemma-4-26b-a4b-it:free" },
+    // Fast backup watchers if Google/OpenRouter unavailable
+    { provider: "groq", model: "openai/gpt-oss-20b" },
+    { provider: "groq", model: "openai/gpt-oss-120b" },
+    { provider: "pollinations", model: "openai-fast" },
+  ];
+}
+
+async function callWatcherModel(promptText, maxTokens = 400) {
+  const models = getWatcherModelList();
+  for (const { provider, model } of models) {
+    const { url, key } = getProviderConfig(provider);
+    if (!url || !key) continue;
+    try {
+      const headers = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${key}`,
+      };
+      if (provider === "openrouter") {
+        headers["HTTP-Referer"] = "https://github.com/toodos/discord-reminder-bot";
+        headers["X-Title"] = "Oakawol Bot";
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 9000);
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: promptText }],
+          max_tokens: maxTokens,
+          temperature: 0.2,
+        }),
+      }).finally(() => clearTimeout(timeout));
+
+      if (!res.ok) continue;
+      const data = await res.json();
+      const content = data.choices?.[0]?.message?.content;
+      if (content) return { text: content, provider, model };
+    } catch (e) {
+      // Silent failover to next watcher model
+    }
+  }
+  return null;
+}
+
+function getOrCreateChannelBuffer(channelId) {
+  let entry = channelChatBuffers.get(channelId);
+  if (!entry) {
+    if (channelChatBuffers.size >= 60) {
+      const oldestKey = channelChatBuffers.keys().next().value;
+      if (oldestKey) channelChatBuffers.delete(oldestKey);
+    }
+    entry = {
+      messages: [],
+      pendingCount: 0,
+      summary: "",
+      lastDigestAt: 0,
+      digestInFlight: false,
+    };
+    channelChatBuffers.set(channelId, entry);
+  }
+  return entry;
+}
+
+function recordPassiveChannelMessage(message, isTicket = false) {
+  if (!message.guild || message.author.bot) return;
+  const content = (message.content || "").trim();
+  if (!content || content.startsWith("!")) return;
+
+  const entry = getOrCreateChannelBuffer(message.channel.id);
+  const clipped = content.length > 240 ? content.slice(0, 237) + "..." : content;
+  entry.messages.push({
+    authorId: message.author.id,
+    authorName: message.author.username,
+    content: clipped,
+    timestamp: message.createdTimestamp || Date.now(),
+  });
+  if (entry.messages.length > 12) {
+    entry.messages.shift();
+  }
+
+  if (isTicket) return;
+
+  entry.pendingCount += 1;
+  // Batch 6 messages & enforce 15s cooldown to stay well within Gemma 4 31B's 16K TPM / 30 RPM limits
+  if (!entry.digestInFlight && entry.pendingCount >= 6 && (Date.now() - entry.lastDigestAt) >= 15000) {
+    entry.pendingCount = 0;
+    entry.lastDigestAt = Date.now();
+    void runPassiveChannelDigest(message.channel.id).catch(() => {});
+  }
+}
+
+async function runPassiveChannelDigest(channelId) {
+  const entry = channelChatBuffers.get(channelId);
+  if (!entry || entry.messages.length === 0 || entry.digestInFlight) return;
+  entry.digestInFlight = true;
+  try {
+    const recentChat = entry.messages
+      .slice(-8)
+      .map(m => `[${m.authorName} (id:${m.authorId})]: ${m.content}`)
+      .join("\n");
+
+    const prompt = `You are a passive Discord chat history reader running on Gemma 4 31B.
+Read these recent messages from a Discord channel and maintain awareness of what users are talking about + remember any personal facts users share.
+
+PREVIOUS CHANNEL SUMMARY:
+${entry.summary || "None yet."}
+
+RECENT MESSAGES:
+${recentChat}
+
+Return STRICT JSON ONLY:
+{
+  "channelSummary": "2-3 concise sentences summarizing the current topic/context in this channel",
+  "userFacts": [
+    { "userId": "exact numeric id from id:...", "fact": "short 3rd-person fact about that user if they revealed personal info, plans, tastes, games, location, etc." }
+  ]
+}
+If no personal user facts were shared, return "userFacts": [].`;
+
+    const result = await callWatcherModel(prompt, 320);
+    if (!result?.text) return;
+    const raw = result.text.replace(/```json\s*/gi, "").replace(/```/g, "").trim();
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (!match) return;
+
+    const parsed = JSON.parse(match[0]);
+    if (parsed.channelSummary && typeof parsed.channelSummary === "string") {
+      entry.summary = parsed.channelSummary.trim().slice(0, 600);
+    }
+    if (Array.isArray(parsed.userFacts)) {
+      for (const item of parsed.userFacts.slice(0, 6)) {
+        if (item?.userId && /^\d{17,20}$/.test(String(item.userId)) && typeof item.fact === "string" && item.fact.trim().length >= 5) {
+          db.addUserFact(String(item.userId), item.fact.trim());
+        }
+      }
+    }
+  } catch (e) {
+    // Silent failover
+  } finally {
+    entry.digestInFlight = false;
+  }
+}
+
+async function checkWakeWordWithGemma(message) {
+  const entry = getOrCreateChannelBuffer(message.channel.id);
+  const recentLines = entry.messages
+    .slice(-8)
+    .map(m => `${m.authorName}: ${m.content}`)
+    .join("\n");
+
+  const prompt = `You are Oakawol Bot's fast Gemma 4 31B wake-word checker.
+A user in a Discord server channel just wrote a message containing "Oakawol" WITHOUT @mentioning the bot.
+Decide if Oakawol Bot should respond, and summarize the channel context for the main Gemini 3.5 response model.
+
+CHANNEL SUMMARY SO FAR:
+${entry.summary || "General chat"}
+
+RECENT CHANNEL MESSAGES:
+${recentLines || "(no prior messages)"}
+
+CURRENT MESSAGE FROM ${message.author.username}:
+${message.content.slice(0, 500)}
+
+Return STRICT JSON ONLY:
+{
+  "shouldRespond": true or false (true whenever someone is calling Oakawol, greeting Oakawol, asking Oakawol something, or talking to Oakawol; false ONLY if it is clearly spam, pasted logs, or a random unrelated quote),
+  "contextBrief": "1-2 sentences explaining what the user wants or is referring to from the chat history"
+}`;
+
+  try {
+    const result = await callWatcherModel(prompt, 200);
+    if (result?.text) {
+      const raw = result.text.replace(/```json\s*/gi, "").replace(/```/g, "").trim();
+      const match = raw.match(/\{[\s\S]*\}/);
+      if (match) {
+        const parsed = JSON.parse(match[0]);
+        return {
+          shouldRespond: parsed.shouldRespond !== false,
+          contextBrief: typeof parsed.contextBrief === "string" ? parsed.contextBrief.trim() : "",
+        };
+      }
+    }
+  } catch (e) {}
+
+  // Safe default: if user literally typed "oakawol", respond instead of ignoring if watcher errored
+  return { shouldRespond: true, contextBrief: entry.summary || "" };
+}
+
 function persistUserTurn(message, userPrompt, botReply) {
   const isDM = !message.guild;
   const meta = {
@@ -254,15 +454,6 @@ async function extractAndPersistUserMemory(user, userPrompt, botReply, isDM) {
     const recentFacts = (profile.facts || []).slice(-20);
     const existingSummary = profile.summary || "None yet.";
 
-    const extractorModels = [
-      { provider: "gemini", model: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite" },
-      { provider: "gemini", model: "gemini-2.5-flash" },
-      { provider: "groq", model: "llama-3.1-8b-instant" },
-      { provider: "groq", model: "openai/gpt-oss-20b" },
-      { provider: "openrouter", model: "google/gemini-2.5-flash" },
-      { provider: "pollinations", model: "openai-fast" },
-    ];
-
     const extractionPrompt = `You are a persistent memory manager for a Discord bot.
 Analyze this ${isDM ? "PRIVATE DM" : "SERVER"} interaction with user "${user.username}" and extract ANYTHING worth remembering long-term so the bot remembers most things about them across DMs and servers.
 
@@ -283,60 +474,30 @@ Return STRICT JSON ONLY (no markdown, no explanation) with this schema:
   "updatedSummary": string or null (a rich 3-6 sentence rolling summary merging EXISTING KNOWN SUMMARY with any important new context; return null if nothing changed enough to update)
 }`;
 
-    for (const { provider, model } of extractorModels) {
-      const { url, key } = getProviderConfig(provider);
-      if (!url || !key) continue;
+    try {
+      const watcherRes = await callWatcherModel(extractionPrompt, 450);
+      if (!watcherRes?.text) return;
+      const raw = watcherRes.text.replace(/```json\s*/gi, "").replace(/```/g, "").trim();
+      const jsonMatch = raw.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) return;
 
-      try {
-        const headers = {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${key}`,
-        };
-        if (provider === "openrouter") {
-          headers["HTTP-Referer"] = "https://github.com/toodos/discord-reminder-bot";
-          headers["X-Title"] = "Oakawol Bot";
-        }
-
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 10000);
-        const res = await fetch(url, {
-          method: "POST",
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify({
-            model,
-            messages: [{ role: "user", content: extractionPrompt }],
-            max_tokens: 450,
-            temperature: 0.2,
-          }),
-        }).finally(() => clearTimeout(timeout));
-
-        if (!res.ok) continue;
-        const data = await res.json();
-        let raw = data.choices?.[0]?.message?.content || "";
-        raw = raw.replace(/```json\s*/gi, "").replace(/```/g, "").trim();
-        const jsonMatch = raw.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) continue;
-
-        const parsed = JSON.parse(jsonMatch[0]);
-        if (parsed.preferredName && typeof parsed.preferredName === "string" && parsed.preferredName.trim().length >= 2) {
-          db.updateUserProfile(user.id, { preferredName: parsed.preferredName.trim().slice(0, 30) });
-        }
-        if (Array.isArray(parsed.newFacts) && parsed.newFacts.length > 0) {
-          const cleanFacts = parsed.newFacts
-            .filter(f => typeof f === "string" && f.trim().length >= 4)
-            .slice(0, 8);
-          if (cleanFacts.length > 0) {
-            db.addUserFactsBatch(user.id, cleanFacts);
-          }
-        }
-        if (parsed.updatedSummary && typeof parsed.updatedSummary === "string" && parsed.updatedSummary.trim().length >= 10) {
-          db.updateUserProfile(user.id, { summary: parsed.updatedSummary.trim().slice(0, 1200) });
-        }
-        break;
-      } catch (e) {
-        // Silent failover to next fast model
+      const parsed = JSON.parse(jsonMatch[0]);
+      if (parsed.preferredName && typeof parsed.preferredName === "string" && parsed.preferredName.trim().length >= 2) {
+        db.updateUserProfile(user.id, { preferredName: parsed.preferredName.trim().slice(0, 30) });
       }
+      if (Array.isArray(parsed.newFacts) && parsed.newFacts.length > 0) {
+        const cleanFacts = parsed.newFacts
+          .filter(f => typeof f === "string" && f.trim().length >= 4)
+          .slice(0, 8);
+        if (cleanFacts.length > 0) {
+          db.addUserFactsBatch(user.id, cleanFacts);
+        }
+      }
+      if (parsed.updatedSummary && typeof parsed.updatedSummary === "string" && parsed.updatedSummary.trim().length >= 10) {
+        db.updateUserProfile(user.id, { summary: parsed.updatedSummary.trim().slice(0, 1200) });
+      }
+    } catch (e) {
+      // Silent failover
     }
   }).catch(() => {});
 
@@ -385,33 +546,39 @@ function getAiModelList(isComplex = false) {
       // Frontier Intelligence: Gemini 4 Hydrogen for complex coding, math, architecture & deep reasoning
       { provider: "gemini",       model: process.env.GEMINI_COMPLEX_MODEL || "gemini-4-hydrogen", supportsTools: true },
       { provider: "gemini",       model: "gemini-4-hydrogen",               supportsTools: true },
-      { provider: "gemini",       model: "gemini-2.5-pro",                   supportsTools: true },
+      { provider: "gemini",       model: "gemini-3.5-flash",                supportsTools: true },
+      { provider: "gemini",       model: "gemini-2.5-pro",                  supportsTools: true },
       { provider: "gemini",       model: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite", supportsTools: true },
-      { provider: "gemini",       model: "gemini-3.5-flash-lite",            supportsTools: true },
-      { provider: "gemini",       model: "gemini-2.5-flash",                 supportsTools: true },
-      // High-Speed: Groq
-      { provider: "groq",         model: "openai/gpt-oss-120b",              supportsTools: true },
-      { provider: "groq",         model: "qwen/qwen3.8-27b",                 supportsTools: true },
+      { provider: "gemini",       model: "gemini-3.5-flash-lite",           supportsTools: true },
+      { provider: "gemini",       model: "gemini-2.5-flash",                supportsTools: true },
+      // High-Speed: Groq & OpenRouter Gemini 3.5
+      { provider: "openrouter",   model: "google/gemini-3.5-flash",         supportsTools: true },
+      { provider: "openrouter",   model: "google/gemini-3.5-flash-lite",    supportsTools: true },
+      { provider: "groq",         model: "openai/gpt-oss-120b",             supportsTools: true },
+      { provider: "groq",         model: "qwen/qwen3.8-27b",                supportsTools: true },
       // Fallbacks
-      { provider: "openrouter",   model: "google/gemini-2.5-flash",          supportsTools: true },
-      { provider: "pollinations", model: "openai-fast",                      supportsTools: true },
+      { provider: "openrouter",   model: "google/gemini-2.5-flash",         supportsTools: true },
+      { provider: "pollinations", model: "openai-fast",                     supportsTools: true },
     ];
   }
 
   return [
-    // Standard Casual & Daily: Gemini 3.5 Flash Lite (ultra-low latency, friendly banter)
+    // Standard Casual & Daily: Gemini 3.5 Flash Lite / Flash (ultra-low latency, friendly banter)
     { provider: "gemini",       model: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite", supportsTools: true },
-    { provider: "gemini",       model: "gemini-3.5-flash-lite",            supportsTools: true },
-    { provider: "gemini",       model: "gemini-2.5-flash",                 supportsTools: true },
-    { provider: "gemini",       model: "gemini-2.0-flash",                 supportsTools: true },
-    { provider: "gemini",       model: "gemini-2.5-pro",                   supportsTools: true },
-    // High-Speed: Groq
-    { provider: "groq",         model: "openai/gpt-oss-120b",              supportsTools: true },
-    { provider: "groq",         model: "qwen/qwen3.8-27b",                 supportsTools: true },
-    { provider: "groq",         model: "openai/gpt-oss-20b",               supportsTools: true },
+    { provider: "gemini",       model: "gemini-3.5-flash-lite",           supportsTools: true },
+    { provider: "gemini",       model: "gemini-3.5-flash",                supportsTools: true },
+    { provider: "gemini",       model: "gemini-2.5-flash",                supportsTools: true },
+    { provider: "gemini",       model: "gemini-2.0-flash",                supportsTools: true },
+    { provider: "gemini",       model: "gemini-2.5-pro",                  supportsTools: true },
+    // High-Speed: OpenRouter Gemini 3.5 & Groq
+    { provider: "openrouter",   model: "google/gemini-3.5-flash-lite",    supportsTools: true },
+    { provider: "openrouter",   model: "google/gemini-3.5-flash",         supportsTools: true },
+    { provider: "groq",         model: "openai/gpt-oss-120b",             supportsTools: true },
+    { provider: "groq",         model: "qwen/qwen3.8-27b",                supportsTools: true },
+    { provider: "groq",         model: "openai/gpt-oss-20b",              supportsTools: true },
     // Fallbacks
-    { provider: "openrouter",   model: "google/gemini-2.5-flash",          supportsTools: true },
-    { provider: "pollinations", model: "openai-fast",                      supportsTools: true },
+    { provider: "openrouter",   model: "google/gemini-2.5-flash",         supportsTools: true },
+    { provider: "pollinations", model: "openai-fast",                     supportsTools: true },
   ];
 }
 
@@ -572,58 +739,71 @@ module.exports = async function onMessageCreate(message) {
   }
 
   const isDM = !message.guild;
-  const isChatRequest = isDM || message.mentions.has(message.client.user);
+  const hasExplicitMention = message.mentions.has(message.client.user);
+  const contentWithoutUrls = (message.content || "").replace(/https?:\/\/[^\s]+/gi, "");
+  const hasWakeWord = !isDM && !hasExplicitMention && /\boakawol\b/i.test(contentWithoutUrls);
+  let isChatRequest = isDM || hasExplicitMention;
+  let wakeWordContext = "";
 
-  // If this is a DM prefix command that already executed above, still log the DM message
-  // (Handled inside prefix command execution if isDM)
-
-  // ----- TICKET LINK CHECKER -----
+  // ----- TICKET LINK CHECKER & PASSIVE GEMMA 4 31B CHANNEL WATCHER -----
+  let ticket = null;
   if (!isDM) {
-    const ticket = db.getTicket(message.channel.id);
-    if (ticket) {
-      const config = db.getGuildConfig(message.guild.id);
-      const isAdmin = message.member && (
-        message.member.permissions.has(PermissionFlagsBits.Administrator) ||
-        (config.adminRoleId &&
-          message.member.roles.cache.has(config.adminRoleId))
-      );
-      if (!isAdmin) {
-        const urlMatch = message.content.match(URL_REGEX);
-        if (urlMatch) {
-          (async () => {
-            const url = urlMatch[0];
-            try {
-              // React with loading icon
-              await message.react(LOADING_EMOJI).catch(() => {});
-              
-              // Verify the link status
-              const result = await verifyLinkStatus(url);
-              
-              // Remove the loading reaction
-              const loadingReaction = message.reactions.cache.get(LOADING_EMOJI);
-              if (loadingReaction) {
-                await loadingReaction.users.remove(message.client.user.id).catch(() => {});
-              }
-              
-              if (result.working && (!result.isReddit || !result.removed)) {
-                // React with check mark with 8 second delay
-                setTimeout(() => {
-                  message.react(CHECK_EMOJI).catch(() => {});
-                }, 8000);
-              } else {
-                // React with cross mark
-                await message.react('❌').catch(() => {});
-              }
-            } catch (err) {
-              console.error('[Ticket Link Checker Error]', err);
-              const loadingReaction = message.reactions.cache.get(LOADING_EMOJI);
-              if (loadingReaction) {
-                await loadingReaction.users.remove(message.client.user.id).catch(() => {});
-              }
+    ticket = db.getTicket(message.channel.id);
+    // Always record server messages in bounded buffer and digest every 6 messages via Gemma 4 31B
+    recordPassiveChannelMessage(message, Boolean(ticket));
+  }
+
+  if (hasWakeWord) {
+    const wakeDecision = await checkWakeWordWithGemma(message);
+    if (wakeDecision.shouldRespond) {
+      isChatRequest = true;
+      wakeWordContext = wakeDecision.contextBrief || "";
+    }
+  }
+
+  if (!isDM && ticket) {
+    const config = db.getGuildConfig(message.guild.id);
+    const isAdmin = message.member && (
+      message.member.permissions.has(PermissionFlagsBits.Administrator) ||
+      (config.adminRoleId &&
+        message.member.roles.cache.has(config.adminRoleId))
+    );
+    if (!isAdmin) {
+      const urlMatch = message.content.match(URL_REGEX);
+      if (urlMatch) {
+        (async () => {
+          const url = urlMatch[0];
+          try {
+            // React with loading icon
+            await message.react(LOADING_EMOJI).catch(() => {});
+            
+            // Verify the link status
+            const result = await verifyLinkStatus(url);
+            
+            // Remove the loading reaction
+            const loadingReaction = message.reactions.cache.get(LOADING_EMOJI);
+            if (loadingReaction) {
+              await loadingReaction.users.remove(message.client.user.id).catch(() => {});
+            }
+            
+            if (result.working && (!result.isReddit || !result.removed)) {
+              // React with check mark with 8 second delay
+              setTimeout(() => {
+                message.react(CHECK_EMOJI).catch(() => {});
+              }, 8000);
+            } else {
+              // React with cross mark
               await message.react('❌').catch(() => {});
             }
-          })();
-        }
+          } catch (err) {
+            console.error('[Ticket Link Checker Error]', err);
+            const loadingReaction = message.reactions.cache.get(LOADING_EMOJI);
+            if (loadingReaction) {
+              await loadingReaction.users.remove(message.client.user.id).catch(() => {});
+            }
+            await message.react('❌').catch(() => {});
+          }
+        })();
       }
     }
   }
@@ -1056,6 +1236,19 @@ module.exports = async function onMessageCreate(message) {
     const userTaste = db.getUserMusicTaste(message.author.id);
     const userTasteArtists = userTaste.topArtists?.length > 0 ? userTaste.topArtists.join(", ") : "Exploring new music";
     userProfilePrompt += `\nPersonal Music Taste (Learned Memory): Top Preferred Artists: ${userTasteArtists}`;
+
+    if (!isDM) {
+      const chanBuf = channelChatBuffers.get(message.channel.id);
+      if (chanBuf?.summary || wakeWordContext) {
+        userProfilePrompt += `\n\n--- LIVE CHANNEL CONTEXT (Analyzed by Gemma 4 31B Watcher) ---`;
+        if (chanBuf?.summary) {
+          userProfilePrompt += `\nOngoing Channel Topic: ${chanBuf.summary}`;
+        }
+        if (wakeWordContext) {
+          userProfilePrompt += `\nWake-Word Intent ("Oakawol" called without @mention): ${wakeWordContext}`;
+        }
+      }
+    }
     userProfilePrompt += `\n-----------------------------------------------------------`;
 
     // Build tool list (built-in tools + cmd tools)
